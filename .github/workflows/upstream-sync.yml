@@ -55,11 +55,22 @@ jobs:
         run: |
           git push --force origin automation/upstream-sync
           if [ -z "$(gh pr list --head automation/upstream-sync --base main --state open --json number --jq '.[].number')" ]; then
-            gh pr create \
+            if gh pr create \
               --base main \
               --head automation/upstream-sync \
               --title "chore: sync updates from upstream sqlit" \
-              --body "This pull request contains new commits from Maxteabag/sqlit. Please review conflicts with the Omarchy integration before merging. CI runs automatically on this pull request."
+              --body "This pull request contains new commits from Maxteabag/sqlit. Please review conflicts with the Omarchy integration before merging. CI runs automatically on this pull request."; then
+              echo "Upstream sync pull request created."
+            else
+              echo "::warning::GitHub blocked automatic pull request creation for GITHUB_TOKEN."
+              echo "Create it from: https://github.com/${GITHUB_REPOSITORY}/compare/main...automation/upstream-sync?expand=1"
+              {
+                echo "### Upstream updates are ready"
+                echo ""
+                echo "GitHub did not allow the workflow token to create the pull request."
+                echo "Create it here: https://github.com/${GITHUB_REPOSITORY}/compare/main...automation/upstream-sync?expand=1"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
             echo "An upstream sync pull request is already open."
           fi
