@@ -34,7 +34,19 @@ jobs:
           fi
           echo "updates=true" >> "$GITHUB_OUTPUT"
           git checkout -B automation/upstream-sync main
-          git merge --no-edit upstream/main
+          if ! git merge --no-edit upstream/main; then
+            conflicts=$(git diff --name-only --diff-filter=U)
+            if [ "$conflicts" = "README.md" ]; then
+              echo "Only README.md conflicts; keeping the fork's user-facing README."
+              git checkout --ours README.md
+              git add README.md
+              git commit --no-edit
+            else
+              echo "::error::Upstream merge needs manual conflict resolution in: $conflicts"
+              git merge --abort
+              exit 1
+            fi
+          fi
 
       - name: Push sync branch and open pull request
         if: steps.merge-upstream.outputs.updates == 'true'
