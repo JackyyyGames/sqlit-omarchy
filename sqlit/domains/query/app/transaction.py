@@ -10,10 +10,17 @@ This module provides:
 from __future__ import annotations
 
 import re
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from .multi_statement import MultiStatementResult
+from sqlit.domains.connections.providers.sqlite.adapter import SQLiteAdapter
+
+from .multi_statement import MultiStatementExecutor, MultiStatementResult
 from .query_service import KeywordQueryAnalyzer, NonQueryResult, QueryKind, QueryResult
 
 if TYPE_CHECKING:
@@ -153,6 +160,8 @@ class TransactionExecutor:
 
     config: ConnectionConfig
     provider: DatabaseProvider
+    tunnel: Any | None = None  # Optional existing SSH tunnel to reuse (e.g. the session's)
+    _created_tunnel: Any | None = None
     _state: TransactionStateManager | None = None
     _transaction_connection: Any | None = None
     _analyzer: KeywordQueryAnalyzer | None = None
@@ -161,10 +170,59 @@ class TransactionExecutor:
         self._state = TransactionStateManager()
         self._analyzer = KeywordQueryAnalyzer()
 
+    def _connect(self) -> Any:
+        """Open a connection with SQLite transaction control or SSH routing as needed."""
+        factory = self.provider.connection_factory
+        is_sqlite = isinstance(factory, SQLiteAdapter)
+        connect_config = self.config
+        if not is_sqlite:
+            tunnel = self.tunnel or self._created_tunnel
+            if tunnel is None and self.config.tunnel and self.config.tunnel.enabled:
+                from sqlit.domains.connections.app.tunnel import create_ssh_tunnel
+
+                self._created_tunnel, _host, _port = create_ssh_tunnel(self.config)
+                tunnel = self._created_tunnel
+            if tunnel is not None:
+                connect_config = self.config.with_endpoint(host="127.0.0.1", port=str(tunnel.local_bind_port))
+        conn = factory.connect(connect_config)
+        if is_sqlite:
+            # SQLite autocommits outside explicit transactions.
+            conn.isolation_level = None
+        try:
+            self.provider.post_connect(conn, self.config)
+        except Exception:
+            pass
+        return conn
+
     @property
     def in_transaction(self) -> bool:
         """Whether we're currently inside a transaction."""
+        if isinstance(self._transaction_connection, sqlite3.Connection):
+            return self._transaction_connection.in_transaction
         return self._state.in_transaction if self._state else False
+
+    @contextmanager
+    def _sqlite_execution_connection(self) -> Iterator[sqlite3.Connection]:
+        conn = self._transaction_connection or self._connect()
+        try:
+            yield conn
+        finally:
+            # SQLite tracks explicit transactions and savepoints itself.
+            if conn.in_transaction:
+                self._transaction_connection = conn
+            else:
+                if self._transaction_connection is conn:
+                    self._transaction_connection = None
+                conn.close()
+
+    def execute_script(self, sql: str, max_rows: int | None = None) -> MultiStatementResult:
+        """Execute a script, keeping SQLite session state for its duration."""
+        if not isinstance(self.provider.connection_factory, SQLiteAdapter):
+            return MultiStatementExecutor(self).execute(sql, max_rows)
+
+        with self._sqlite_execution_connection() as conn:
+            statement_executor = SimpleNamespace(execute=partial(self._execute_on_connection, conn))
+            return MultiStatementExecutor(statement_executor).execute(sql, max_rows)
 
     def execute(self, sql: str, max_rows: int | None = None) -> QueryResult | NonQueryResult:
         """Execute a query with transaction awareness.
@@ -184,6 +242,10 @@ class TransactionExecutor:
         # Normalize SQL: convert blank-line-separated to semicolon-separated
         sql = normalize_for_execution(sql)
 
+        if isinstance(self.provider.connection_factory, SQLiteAdapter):
+            with self._sqlite_execution_connection() as conn:
+                return self._execute_on_connection(conn, sql, max_rows)
+
         statements = split_statements(sql)
         contains_transaction_start = any(is_transaction_start(statement) for statement in statements)
         in_transaction = bool(self._state and self._state.in_transaction)
@@ -200,19 +262,11 @@ class TransactionExecutor:
         if use_persistent:
             # Reuse or create a persistent connection for transaction scope
             if self._transaction_connection is None:
-                self._transaction_connection = self.provider.connection_factory.connect(self.config)
-                try:
-                    self.provider.post_connect(self._transaction_connection, self.config)
-                except Exception:
-                    pass
+                self._transaction_connection = self._connect()
             conn = self._transaction_connection
         else:
             # Not in transaction - use temporary connection
-            conn = self.provider.connection_factory.connect(self.config)
-            try:
-                self.provider.post_connect(conn, self.config)
-            except Exception:
-                pass
+            conn = self._connect()
             is_temp_connection = True
 
         try:
@@ -291,11 +345,7 @@ class TransactionExecutor:
         statements = [s for s in statements if not is_comment_only_statement(s)]
 
         # Create a dedicated connection for this atomic operation
-        conn = self.provider.connection_factory.connect(self.config)
-        try:
-            self.provider.post_connect(conn, self.config)
-        except Exception:
-            pass
+        conn = self._connect()
 
         try:
             # Start transaction
@@ -378,5 +428,11 @@ class TransactionExecutor:
         Always call this when done with the executor.
         """
         self._close_transaction_connection()
+        if self._created_tunnel is not None:
+            try:
+                self._created_tunnel.stop()
+            except Exception:
+                pass
+            self._created_tunnel = None
         if self._state:
             self._state.reset()
